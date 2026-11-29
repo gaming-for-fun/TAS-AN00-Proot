@@ -50,6 +50,39 @@ ensure_zygote() {
     fi
 }
 
+# 把 zygisk=1 写进 magisk.db。必须有一个**活着的** magiskd 才能用 --sqlite，
+# 否则静默失败（原实现踩过这个坑）。
+write_zygisk_setting() {
+    _wz_magisk=$1
+    [ -x "$_wz_magisk" ] || return 1
+    pidof magiskd >/dev/null 2>&1 || return 1
+    "$_wz_magisk" --sqlite \
+        "INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)" \
+        >/dev/null 2>&1 || return 1
+    # 回读确认，避免「看起来成功」
+    "$_wz_magisk" --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null \
+        | grep -q 'value=1'
+}
+
+# [6/7] 之后的自检：system_server / systemui 是否健康。
+# 历史上出现过手动重启 zygote 后 systemui 卡在 D 状态、桌面全黑，
+# 这里提前发现，避免用户以为「安装成功了」却拿到一台半死的机器。
+zygote_health_check() {
+    _hc_bad=0
+    if ! pidof system_server >/dev/null 2>&1; then
+        warn "system_server 未运行"
+        _hc_bad=1
+    fi
+    for _hc_p in $(pidof com.android.systemui 2>/dev/null); do
+        _hc_st=$(awk '{print $3}' "/proc/$_hc_p/stat" 2>/dev/null)
+        if [ "$_hc_st" = "D" ]; then
+            warn "systemui(pid=$_hc_p) 处于 D 状态（不可中断睡眠）"
+            _hc_bad=1
+        fi
+    done
+    return $_hc_bad
+}
+
 # 当前目录存在名为 magisk 的文件时，mount 会失败，先挪开
 mount_tmpfs() {
     _mt_target=$1
@@ -121,8 +154,18 @@ cmd_up() {
     [ -f magisk ] || die "缺少 $RDIR/magisk，请用 magisk-adb.sh 运行"
     [ -f busybox ] || die "缺少 $RDIR/busybox，请用 magisk-adb.sh 运行"
 
-    # 任何情况下都别把设备丢在「没有 zygote」的状态
-    trap ensure_zygote EXIT INT TERM HUP
+    # 任何情况下都别把设备丢在「没有 zygote」的状态，
+    # 也别把 sys.boot_completed 留在 0（否则系统一直以为在开机，PM/UI 会异常）
+    trap 'ensure_zygote; setprop sys.boot_completed 1 2>/dev/null' EXIT INT TERM HUP
+
+    # [fix] zygisk 预置必须在 magiskd 存活时写。
+    # 原实现放在 [4/7]，此时 [1/7] 已经把 daemon 停了，--sqlite 没有 socket，
+    # 静默失败 —— 实测 settings 表里根本没有 zygisk 键。
+    if write_zygisk_setting "$RDIR/magisk"; then
+        ui "    zygisk=1 已写入（本轮 daemon 重启后生效）"
+    else
+        warn "当前没有可用的 magiskd，zygisk 预置推迟到 [6/7] 之后写（本轮不生效）"
+    fi
 
     ui "== Magisk ADB Live Setup (Magisk 31.1) =="
     ui "API: $(getprop ro.build.version.sdk)   ABI: $(getprop ro.product.cpu.abi)   SELinux: $(getenforce 2>/dev/null)"
@@ -228,14 +271,13 @@ cmd_up() {
     ############################################################
     ui "[4/7] 预初始化与 SELinux 规则"
     ############################################################
-    # CVE-2026-43499 port: magiskd 只在「第一次启动」时读一次 settings 里的
-    # zygisk 开关；之后再写 sqlite 也不会重建 zygisk 引擎（实测：改完软重启
-    # 仍然 /debug_ramdisk/.magisk/zygisk 不存在、管理器显示禁用）。
-    # 所以必须在 magiskd 这轮首次启动之前就把 zygisk 预置为 1。
-    "$MAGISKTMP/magisk" --sqlite \
-        "INSERT OR REPLACE INTO settings (key,value) VALUES('zygisk',1)" \
-        >/dev/null 2>&1 \
-        && ui "    zygisk 已预置为 1（magiskd 首次启动即启用）"
+    # [fix] 这里 magiskd 已经在 [1/7] 被停掉，--sqlite 必然没有 socket → 静默失败。
+    # 预置已在 cmd_up 开头（daemon 还活着时）写过一次，这里只做兜底尝试。
+    if write_zygisk_setting "$MAGISKTMP/magisk"; then
+        ui "    zygisk 已预置为 1（magiskd 首次启动即启用）"
+    else
+        warn "    zygisk 预置未生效（无存活 magiskd），本轮内置 Zygisk 不会启用"
+    fi
     MAKEDEV=1 "$MAGISKTMP/magisk" --preinit-device 2>/dev/null \
         || warn "--preinit-device 失败（可能无影响）"
 
@@ -310,6 +352,36 @@ cmd_up() {
     "$MAGISKTMP/magisk" --service
     sleep 2
     "$MAGISKTMP/magisk" --boot-complete
+
+    # [fix] 原实现把 sys.boot_completed 置 0 后**再没恢复**，
+    # 系统会一直认为「还在开机」：PackageManager 提交安装异常
+    # （见过 INSTALL_FAILED_PACKAGE_CHANGED）、systemui/launcher 不稳定。
+    setprop sys.boot_completed 1 2>/dev/null
+    ui "    sys.boot_completed 已恢复为 1"
+
+    # 可选：Zygisk 注入时序修复。
+    # NeoZygisk 等第三方实现在首次注入时 libandroid_runtime.so 尚未加载完，
+    # 会报 "zygisk64: plt_hook failed"；在 monitor 就绪后再软重启一次 zygote
+    # 可以让注入成功（实测：重启后 libzygisk 已映射且不再报错）。
+    # 代价：会短暂重启框架，偶发 systemui 卡 D 状态/黑屏，默认关闭。
+    if [ -n "${ZYGOTE_FIX:-}" ]; then
+        ui "    ZYGOTE_FIX：软重启 zygote 以修复 Zygisk 注入时序"
+        setprop ctl.restart zygote 2>/dev/null
+        _zf_n=0
+        while [ "$_zf_n" -lt 30 ]; do
+            have_zygote && break
+            sleep 1
+            _zf_n=$((_zf_n + 1))
+        done
+        sleep 3
+    fi
+
+    # 再落盘一次 zygisk，供下一次 daemon 启动使用
+    write_zygisk_setting "$MAGISKTMP/magisk" >/dev/null 2>&1
+
+    if ! zygote_health_check; then
+        warn "自检发现系统进程异常：建议直接重启设备，不要再叠加其他操作"
+    fi
 
     # 复位 bootloop 计数，避免下次被判定为安全模式而禁用全部模块
     reset_bootloop
