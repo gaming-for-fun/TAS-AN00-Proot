@@ -129,6 +129,11 @@ LD_PRELOAD=/data/local/tmp/cve.bin EXP_LOG=1 ROOTSVC=1 SVC_SID=73 \
 2. **boot_id 会被 DIAG 写脏**：`DIAG_READ` 会把 boot_id 缓冲区前 8 字节写成内核指针，之后 ashmem 路径变成 `/dev/ashmem<乱码>` 导致 `open` ENOENT。**每轮之间必须重启**。
 3. **不要连续跑**：失败的 CFI 会留下被劫持的 `misc_fops`，工具自身会报 `no retry this boot`，必须重启。
 4. **手动重启 zygote 有黑屏风险**：`setup.sh` 的 `[6/7]` 用脚本停/起 zygote，偶发 `systemui` 卡在 D 状态、桌面全黑（负一屏正常）。重启即恢复。
+5. **`sys.boot_completed` 未复位（已修）**：旧版脚本在 `[6/7]` 把它置 0 后再没恢复，系统一直认为“还在开机”，直接后果是 `pm install` 报 `INSTALL_FAILED_PACKAGE_CHANGED`、UI 不稳定甚至死机。现在 `[6/7]` 结束与 `EXIT` trap 都会恢复为 1。
+6. **`zygisk=1` 从未写入（已修）**：旧版在 `[4/7]` 写，但该步之前 `[1/7]` 已停掉 magiskd，`--sqlite` 没有 socket，静默失败。现在改到 `cmd_up` 开头（daemon 存活时）写入并回读确认。
+7. **首次 Zygisk 注入必然失败（时序）**：第三方实现（NeoZygisk 等）在首次注入时 `libandroid_runtime.so` 尚未加载完，`lsplt::CommitHook()` 必然失败并打印 `zygisk64: plt_hook failed`。**在 monitor 就绪后软重启一次 zygote 即可成功**（实测：重启后 `libzygisk` 已映射进 zygote 且不再报错）。已做成 `ZYGOTE_FIX=1` 开关，默认关闭——它会短暂重启框架，偶发黑屏。
+8. **内置 Zygisk 在 live 模式下不可用**：`/debug_ramdisk/.magisk/zygisk` 永远不会生成，因为它依赖 magiskinit 在真实 boot 阶段对 zygote 做的注入准备。live 安装必须走第三方实现（NeoZygisk / ReZygisk），且按第 7 条处理时序。
+9. **`zygisk_health_check`**：脚本现在会检查 `system_server` 是否存活、`systemui` 是否卡在 D 状态，异常时提示“先重启，别再叠加操作”。
 
 ## 7. Kitsune Mask 的额外结论（未采用）
 
