@@ -19,3 +19,10 @@ legacy_ps1/
 # 系统
 Thumbs.db
 desktop.ini
+
+# 本机固件与反推产物（体积大，不随仓库分发）
+BOOT.img
+Image
+kernel.raw
+TAS-AN00.elf
+_work/
